@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android (APK + AAB)
 
 on:
   push:
@@ -19,47 +19,47 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # يفك أي ملف ZIP (بأي اسم) يحتوي package.json قبل البناء، أو يستخدم الجذر إن كان المشروع مفكوكاً
-      - name: Extract project archive (any ZIP name)
+      - name: Find and extract project archive (any ZIP filename)
         shell: bash
         run: |
           set -euo pipefail
           if [[ -f "$GITHUB_WORKSPACE/package.json" ]]; then
             PROJECT_DIR="$GITHUB_WORKSPACE"
           else
-            SRC="$GITHUB_WORKSPACE/_github_source"
-            mkdir -p "$SRC"
+            mkdir -p "$GITHUB_WORKSPACE/_github_source"
             ARCHIVE=""
+            LIST="$RUNNER_TEMP/zip-list.txt"
             while IFS= read -r -d '' candidate; do
-              if unzip -Z1 "$candidate" 2>/dev/null | grep -v '^__MACOSX/' | grep -Eq '(^|/)package\.json$'; then
-                ARCHIVE="$candidate"; break
-              fi
-            done < <(find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -iname '*.zip' \
-                      ! -path '*/_github_source/*' ! -path '*/node_modules/*' -print0 | sort -z)
+              # لا نستخدم grep -q داخل pipe مع pipefail (يسبب SIGPIPE وفشلاً متقطعاً)
+              unzip -Z1 "$candidate" > "$LIST" 2>/dev/null || continue
+              if grep -Eq '(^|/)package\.json$' "$LIST"; then ARCHIVE="$candidate"; break; fi
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -iname '*.zip' ! -path '*/_github_source/*' -print0 | sort -z)
+
             if [[ -n "$ARCHIVE" ]]; then
-              echo "Extracting: $ARCHIVE"
-              unzip -q -o "$ARCHIVE" -x '__MACOSX/*' -d "$SRC"
-              SEARCH_ROOT="$SRC"
+              echo "Extracting source archive: $(basename "$ARCHIVE")"
+              unzip -q -o "$ARCHIVE" -d "$GITHUB_WORKSPACE/_github_source"
+              SEARCH_ROOT="$GITHUB_WORKSPACE/_github_source"
             else
               SEARCH_ROOT="$GITHUB_WORKSPACE"
             fi
-            PACKAGE_FILE="$(find "$SEARCH_ROOT" -maxdepth 7 -type f -name package.json \
-              ! -path '*/node_modules/*' ! -path '*/__MACOSX/*' -print | awk '{ print length, $0 }' | sort -n | head -1 | cut -d' ' -f2-)"
+
+            find "$SEARCH_ROOT" -maxdepth 7 -type f -name package.json ! -path '*/node_modules/*' -print > "$RUNNER_TEMP/pkg-list.txt"
+            PACKAGE_FILE="$(awk '{ print length, $0 }' "$RUNNER_TEMP/pkg-list.txt" | sort -n | sed -n '1p' | cut -d' ' -f2-)"
             if [[ -z "$PACKAGE_FILE" ]]; then
-              echo "::error::No package.json found (neither in the repository nor inside any ZIP)."
+              echo "::error::No package.json found (neither in repository nor in any ZIP archive)."
               exit 1
             fi
             PROJECT_DIR="$(dirname "$PACKAGE_FILE")"
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project directory: $PROJECT_DIR"
+          echo "Project directory resolved successfully."
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Setup Java 21
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -67,86 +67,94 @@ jobs:
 
       - name: Install Node dependencies
         working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
+          set -euo pipefail
           if [[ -f package-lock.json ]]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 
-      - name: Run tests
+      - name: Run project tests
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm test --if-present
 
-      - name: Fetch Quran data
+      - name: Fetch Quran data (verse index for tafsir/audio)
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm run fetch-data --if-present
 
-      # prebuild داخل package.json يجلب صور المصحف ويتحقق من الإحداثيات تلقائياً
-      - name: Build web app
+      # "npm run build" يشغّل تلقائياً prebuild: تنزيل صور المصحف → تحسين الحجم دون فقد → التحقق من الخرائط
+      - name: Build web app (images + optimize + validate)
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm run build
 
-      - name: Add Android platform and sync
+      - name: Size report (web assets)
         working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          { echo "### Web assets size"; node scripts/size-report.mjs /nonexistent; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare Android project
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
           set -euo pipefail
-          [[ -d android ]] || npx cap add android
+          if [[ ! -d android ]]; then npx cap add android; fi
           npx cap sync android
+          test -f android/gradlew || { echo "::error::Capacitor Android Gradle wrapper not found."; exit 1; }
+          chmod +x android/gradlew
 
-      # يولّد أيقونات التطبيق (على نمط غلاف مصحف التجويد) من مجلد assets
-      - name: Generate app icons
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          set -euo pipefail
-          npx capacitor-assets generate --android \
-            --iconBackgroundColor '#7A1612' --iconBackgroundColorDark '#7A1612'
-
-      # بدون أسرار: يُنشأ مفتاح تجريبي ليُنتج APK موقّعاً قابلاً للتثبيت. مع الأسرار: يُستخدم مفتاحك.
-      - name: Configure signing
+      - name: Configure release signing (real key, or temporary test key)
         working-directory: ${{ env.PROJECT_DIR }}
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          SEC_STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          SEC_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          SEC_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          KS="$RUNNER_TEMP/release.jks"
-          if [[ -n "$KEYSTORE_BASE64" && -n "$SEC_STORE_PASS" && -n "$SEC_KEY_ALIAS" && -n "$SEC_KEY_PASS" ]]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS"
-            SP="$SEC_STORE_PASS"; KA="$SEC_KEY_ALIAS"; KP="$SEC_KEY_PASS"
-            echo "Using the release keystore from secrets."
+          if [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" && -n "$KEY_ALIAS" && -n "$KEY_PASSWORD" ]]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+            KS_PASS="$KEYSTORE_PASSWORD"; K_ALIAS="$KEY_ALIAS"; K_PASS="$KEY_PASSWORD"
+            echo "Signing with the real release key."
           else
-            SP="android123"; KA="mushaf"; KP="android123"
-            keytool -genkeypair -v -keystore "$KS" -storepass "$SP" -keypass "$KP" \
-              -alias "$KA" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Mushaf Tajweed"
+            KS_PASS="$(openssl rand -hex 12)"; K_ALIAS="testkey"; K_PASS="$KS_PASS"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storetype PKCS12 -alias "$K_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 3650 -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -dname "CN=Test Key, O=Test, C=EG" >/dev/null 2>&1
             echo "::warning::No signing secrets: APK signed with a generated test key (installable, not for Play Store)."
           fi
-          {
-            echo "KEYSTORE_PATH=$KS"
-            echo "KEYSTORE_PASSWORD=$SP"
-            echo "KEY_ALIAS=$KA"
-            echo "KEY_PASSWORD=$KP"
-          } >> "$GITHUB_ENV"
+          echo "::add-mask::$KS_PASS"; echo "::add-mask::$K_PASS"
           cat android-signing/signing.gradle >> android/app/build.gradle
+          {
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PASSWORD=$KS_PASS"
+            echo "KEY_ALIAS=$K_ALIAS"
+            echo "KEY_PASSWORD=$K_PASS"
+          } >> "$GITHUB_ENV"
 
-      - name: Build APK and AAB
+      - name: Build Android APK and AAB
         working-directory: ${{ env.PROJECT_DIR }}/android
-        run: |
-          chmod +x ./gradlew
-          ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
-
-      - name: Collect outputs
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          cp "$PROJECT_DIR"/android/app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/out/MushafTajweed.apk"
-          cp "$PROJECT_DIR"/android/app/build/outputs/bundle/release/*.aab "$GITHUB_WORKSPACE/out/MushafTajweed.aab" || true
-          ls -la "$GITHUB_WORKSPACE/out"
+          ./gradlew assembleRelease bundleRelease --no-daemon
 
-      - name: Upload artifacts
+      - name: Size report (APK / AAB)
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          { echo "### Android outputs"; node scripts/size-report.mjs | grep -E '\.(apk|aab)' || true; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # ملفان منفصلان: تحميل الـAPK وحده يوفّر نحو نصف الحجم (AAB مخصّص لـGoogle Play فقط)
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: MushafTajweed-android
-          path: out/*
+          name: android-apk
           if-no-files-found: error
-          retention-days: 30
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/release/*.apk
+
+      - name: Upload AAB (Google Play only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-aab
+          if-no-files-found: error
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/bundle/release/*.aab
